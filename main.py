@@ -1,110 +1,128 @@
 from dotenv import load_dotenv
 from pydantic import BaseModel
 from langchain_openai import AzureChatOpenAI
-from langchain_core.output_parsers import PydanticOutputParser
 from langchain.agents import create_agent
 from langchain.messages import HumanMessage
-from langgraph.checkpoint.memory import InMemorySaver 
-from langchain_core.runnables import RunnableConfig 
+from langgraph.checkpoint.memory import InMemorySaver
+from langchain_core.runnables import RunnableConfig
 from langchain.agents.middleware import SummarizationMiddleware
 from tools import search_tool_func, wikipedia_tool_func, save_to_txt_tool_func
 
+import logging
+from typing import Optional, Tuple, Any
+
 load_dotenv()
 
-def extract_and_print_summary(response):
-    """Extract and print the summary from the agent response with error handling."""
-    try:
-        if response is None:
-            print("Error: Response is None")
-            return
-        
-        structured_response = response.get('structured_response')
-        if structured_response is None:
-            print("Error: No structured_response in response")
-            return
-        
-        if hasattr(structured_response, 'summary'):
-            print(structured_response.summary)
-            print("Tools used:", structured_response.tools_used)
-        else:
-            print("Error: No summary attribute in structured_response")
-    except Exception as e:
-        print(f"Error processing response: {str(e)}")
 
-# Define all the responses you want to get from the agent 
-# in a structured format using Pydantic models
+def setup_logging():
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
+
+
+def extract_and_print_summary(response: Any) -> None:
+    """Safely extract and print a structured summary from agent response."""
+    if response is None:
+        logging.error("Response is None")
+        return
+
+    structured_response = None
+    try:
+        # agent.invoke results are often dict-like; be defensive
+        if isinstance(response, dict):
+            structured_response = response.get("structured_response")
+        else:
+            structured_response = getattr(response, "structured_response", None)
+    except Exception as e:
+        logging.exception("Failed to read structured_response: %s", e)
+        return
+
+    if structured_response is None:
+        logging.error("No structured_response found in agent response")
+        return
+
+    if hasattr(structured_response, "summary"):
+        print(structured_response.summary)
+        print("Tools used:", getattr(structured_response, "tools_used", "n/a"))
+    else:
+        logging.error("structured_response has no 'summary' attribute")
+
+
+# Pydantic model for structured output
 class ResearchResponse(BaseModel):
     topic: str
     summary: str
     sources: list[str]
     tools_used: list[str]
 
-llm = AzureChatOpenAI(
-    azure_deployment="o4-mini",
-    api_version="2024-12-01-preview")
 
-parser = PydanticOutputParser(pydantic_object=ResearchResponse)
+def build_agent() -> Tuple[Any, RunnableConfig]:
+    """Create and return the agent and runnable config."""
+    llm = AzureChatOpenAI(
+        azure_deployment="o4-mini", 
+        api_version="2024-12-01-preview"
+    )
 
-# Used for summarization of in memory context
-summarization_middleware =  SummarizationMiddleware(
-            model=llm,
-            trigger=("tokens", 4000),
-            keep=("messages", 3)
-        )
+    summarization_middleware = SummarizationMiddleware(
+        model=llm, 
+        trigger=("tokens", 4000), 
+        keep=("messages", 20)
+    )
 
-system_prompt = f"""
-You are a research assistant that will help generate a research paper.
-Answer the user query and use necessary tools.
-If the question is not research related, convert it into a research-style answer.
-"""
+    system_prompt = (
+        "You are a research assistant that will help generate a research paper.\n"
+        "Answer the user query and use necessary tools.\n"
+        "If the question is not research related, convert it into a research-style answer."
+    )
 
-tools = [
-    search_tool_func, 
-    wikipedia_tool_func,
-    save_to_txt_tool_func]
+    tools = [search_tool_func, wikipedia_tool_func, save_to_txt_tool_func]
 
-agent = create_agent(
-    model = llm,
-    tools = tools,
-    middleware=[
-       summarization_middleware
-    ],
-    system_prompt = system_prompt,
-    response_format= ResearchResponse,
-    checkpointer=InMemorySaver(),  # Non-Prod Grade cause it uses RAM
-    debug=False
-)
+    agent = create_agent(
+        model=llm,
+        tools=tools,
+        middleware=[summarization_middleware],
+        system_prompt=system_prompt,
+        response_format=ResearchResponse,
+        checkpointer=InMemorySaver(),
+        debug=False,
+    )
 
-# thread_id is used to identify the conversation thread in the memory.
-config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+    config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+    return agent, config
 
-print("Conversation started. Type 'q' or 'quit' to end.")
-while True:
-    query = input("Enter your research question (or 'q' to quit): ")
-    if query.strip().lower() in ("q", "quit", "exit"):
-        print("Ending conversation.")
-        break
 
+def handle_query(agent: Any, config: RunnableConfig, query: str) -> Optional[Any]:
+    """Invoke the agent for a single query and return the raw response or None on failure."""
     try:
-        response = agent.invoke(
-            {"messages": [
-                HumanMessage(query)
-            ]},
-            config
-        )
-    except Exception as e:
-        print(f"Error invoking agent: {e}")
-        # continue the loop so user can try another query
-        cont = input("Press Enter to try another question, or type 'q' to quit: ")
+        return agent.invoke({"messages": [HumanMessage(query)]}, config)
+    except Exception:
+        logging.exception("Error invoking agent for query: %s", query)
+        return None
+
+
+def interactive_loop(agent: Any, config: RunnableConfig) -> None:
+    print("Conversation started. Type 'q' or 'quit' to end.")
+    while True:
+        query = input("Enter your research question (or 'q' to quit): ")
+        if query.strip().lower() in ("q", "quit", "exit"):
+            print("Ending conversation.")
+            break
+
+        response = handle_query(agent, config, query)
+        extract_and_print_summary(response)
+
+        cont = input("Press Enter to ask another question, or type 'q' to quit: ")
         if cont.strip().lower() in ("q", "quit", "exit"):
             print("Ending conversation.")
             break
-        else:
-            continue
 
-    extract_and_print_summary(response)
 
-    cont = input("Press Enter to ask another question, or type 'q' to quit: ")
-    if cont.strip().lower() in ("q", "quit", "exit"):
-        print("Ending conversation.")
-        break
+def main(argv: Optional[list[str]] = None) -> None:
+    setup_logging()
+    agent, config = build_agent()
+
+    interactive_loop(agent, config)
+
+
+if __name__ == "__main__":
+    main()
